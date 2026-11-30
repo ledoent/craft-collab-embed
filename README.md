@@ -388,6 +388,22 @@ app.post('/hooks/wordcraft', express.raw({ type: 'application/json' }), (req, re
 timestamp is more than five minutes away, so an old one can't be replayed. The `delivery` id
 is in the signed body; dedupe on that one rather than the (unsigned) header.
 
+### Embedding the relay in your server
+
+A relay inside your own Node server (`createRelay({ secret, dataDir, server })`) can be driven
+in-process instead of over the HTTP API and webhooks:
+
+| | What it does |
+|---|---|
+| `onEvent(event)` option | Hears every room event as `{ event, app, doc, ...detail }`, with the webhook event names |
+| `relay.inspect(app, doc)` | `{ rev, savedRev, lastSaved, hasSnapshot, people }`, or `null` for a document never stored |
+| `relay.kick(app, doc, sub)` / `relay.closeAll(app, doc)` | As the HTTP API's kick and close, for a loaded room |
+| `relay.dropRoom(app, doc)` | Deletes the document's snapshot, edits and versions; `false` while anyone is in it. The next join starts a new room |
+
+`limits.versionRoles` (default all four roles) says who may list, preview and restore versions.
+A role outside it sees an empty history. `[]` keeps no versions at all, for a host that has its
+own history (a file server's versions, say) and shouldn't hold extra copies of documents.
+
 ### Agents
 
 A program can join a document like a person, for example an AI agent running a headless

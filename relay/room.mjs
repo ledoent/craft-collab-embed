@@ -28,6 +28,9 @@ export const LIMITS = {
   /** At most this many [rev, name] entries of who edited since the newest version are kept in
    * meta.json, for the revisions only the snapshot holds (see `compactEdited`). */
   maxEditedKept: 1000,
+  /** The roles that may list, preview and restore versions. Empty: the relay keeps no versions at
+   * all (a host that keeps its own history, such as a file server's, needs none). */
+  versionRoles: ['edit', 'suggest', 'comment', 'view'],
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -419,8 +422,14 @@ export class Room {
       case 'Version':
         return this.takeVersion(member, msg);
       case 'Versions':
+        // A role without access sees an empty history rather than an error the editor can't show.
+        if (!this.mayUseVersions(member)) return member.send({ t: 'VersionList', versions: [] });
         return member.send({ t: 'VersionList', versions: [...this.versions].reverse().map(({ rev, at, users }) => ({ rev, at, users })) });
       case 'GetVersion':
+        if (!this.mayUseVersions(member)) {
+          if (Number.isSafeInteger(msg.rev)) member.send({ t: 'VersionDoc', rev: msg.rev, doc: null });
+          return;
+        }
         return this.sendVersion(member, msg.rev);
       case 'Exported':
       case 'RunResult':
@@ -505,10 +514,16 @@ export class Room {
     this.sequence(member, msg);
   }
 
+  /** Whether `member`'s role may list, preview and restore versions (`limits.versionRoles`). */
+  mayUseVersions(member) {
+    return this.limits.versionRoles.includes(member.role);
+  }
+
   /** An editor restores a version: the op carries the version's document (`params.doc`). */
   restore(member, msg) {
     const version = msg.params?.version;
     const refuse = () => member.send({ t: 'Refused', seq: msg.seq, reason: 'That version is no longer available' });
+    if (!this.mayUseVersions(member)) return refuse();
     if (!Number.isSafeInteger(version) || !this.versions.some((v) => v.rev === version)) return refuse();
     // The document it replaces is kept as a version first (the holder's copy, asked before the
     // restore reaches it).
@@ -723,6 +738,8 @@ export class Room {
   /** A save at `rev` landed: keep it as a version when there is none yet, the newest is 10
    * minutes old, or the holder is the last editor here (the session is ending). */
   askVersion(holder, rev) {
+    // Nobody may see versions: keep none.
+    if (this.limits.versionRoles.length === 0) return;
     const newest = this.versions.at(-1);
     if (newest && rev <= newest.rev) return;
     const othersEditing = [...this.members.values()].some((m) => m !== holder && m.role === 'edit');
