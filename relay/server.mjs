@@ -106,11 +106,16 @@ async function readJson(req) {
  * `apiKey`: the bearer key of the HTTP API under /api/ (no key: no API).
  * `webhook`: where to POST events (both `url` and `secret`, or webhooks are off).
  * `limits`: overrides of the rooms' LIMITS (room.mjs), such as `idleEvictMs`.
+ * `onEvent(event)`: hear the rooms' events in-process, as `{ event, app, doc, ...detail }` with the
+ * webhooks' event names (joined, left, saved, edited, commented, restored); a host that embeds the
+ * relay needs no webhook round trip to itself.
  */
-export async function createRelay({ secret, dataDir, server, port, host = '127.0.0.1', path = '/relay', apiKey, apiTimeoutMs = API_TIMEOUT_MS, webhook, limits }) {
+export async function createRelay({ secret, dataDir, server, port, host = '127.0.0.1', path = '/relay', apiKey, apiTimeoutMs = API_TIMEOUT_MS, webhook, limits, onEvent }) {
   const store = createStore(dataDir);
   const hooks = createWebhooks(webhook);
   const rooms = new Map();
+  /** Rooms being removed (dropRoom): no lookup may load them until the removal is done. */
+  const removing = new Map();
   let own = null;
   if (!server) {
     own = createServer((req, res) => {
@@ -141,11 +146,24 @@ export async function createRelay({ secret, dataDir, server, port, host = '127.0
   async function roomFor(app, doc) {
     const id = roomKey(app, doc);
     for (;;) {
+      await removing.get(id);
       let entry = rooms.get(id);
       if (!entry) {
-        const events = !hooks
-          ? undefined
-          : (type, detail) => (type === 'edited' ? hooks.edited(doc, detail.rev, detail.name, app) : hooks.send(doc, type, detail, app));
+        const events =
+          !hooks && !onEvent
+            ? undefined
+            : (type, detail) => {
+                if (onEvent) {
+                  try {
+                    onEvent({ event: type, app, doc, ...detail });
+                  } catch (e) {
+                    console.error('relay onEvent:', e);
+                  }
+                }
+                if (!hooks) return;
+                if (type === 'edited') hooks.edited(doc, detail.rev, detail.name, app);
+                else hooks.send(doc, type, detail, app);
+              };
         const onIdle = (room) => {
           if (rooms.get(id)?.room === room) rooms.delete(id);
         };
@@ -270,7 +288,9 @@ export async function createRelay({ secret, dataDir, server, port, host = '127.0
           const named = (a) => APPS[a]?.name ?? `"${String(a).slice(0, 20)}"`;
           return close(4400, `This join token is for ${named(claims.app)}, not ${named(app)}`);
         }
-        const r = await roomFor(claims.app, claims.doc);
+        let r = await roomFor(claims.app, claims.doc);
+        // The room was dropped (dropRoom) between the lookup and now: join its successor.
+        while (r.evicted) r = await roomFor(claims.app, claims.doc);
         if (ws.readyState !== ws.OPEN) return;
         room = r;
         me = { client, sub: claims.sub, user: claims.name, role: claims.role, send, close };
@@ -296,6 +316,57 @@ export async function createRelay({ secret, dataDir, server, port, host = '127.0
     handle,
     get port() {
       return server.address()?.port;
+    },
+    /**
+     * What the relay holds for document `doc` of `app`, or null when it has never been stored:
+     * `{ rev, savedRev, lastSaved, hasSnapshot, people }`. Loads the room from disk if needed (the
+     * same as the HTTP API's info, without a round trip).
+     */
+    async inspect(app, doc) {
+      const id = roomKey(app, doc);
+      await removing.get(id);
+      if (!rooms.has(id) && !(await store.exists(id))) return null;
+      const room = await roomFor(app, doc);
+      return { rev: room.rev, savedRev: room.savedRev, lastSaved: room.lastSaved, hasSnapshot: room.snapshot !== null, people: room.people() };
+    },
+    /** Remove user `sub` (every connection of theirs) from a loaded room; how many connections. */
+    kick(app, doc, sub) {
+      return rooms.get(roomKey(app, doc))?.room.kick(sub) ?? 0;
+    },
+    /** Close a loaded room for everyone, refusing joins for 10 s; how many connections closed. */
+    closeAll(app, doc) {
+      return rooms.get(roomKey(app, doc))?.room.closeAll() ?? 0;
+    },
+    /**
+     * Delete document `doc` of `app` from the relay: its snapshot, edits and versions. Refused
+     * (false) while anyone is in the room; a later join starts a new room. Joins that arrive while
+     * it is being deleted wait for it.
+     */
+    async dropRoom(app, doc) {
+      const id = roomKey(app, doc);
+      if (removing.has(id)) {
+        await removing.get(id);
+        return true;
+      }
+      const entry = rooms.get(id);
+      if (entry) {
+        await entry.ready;
+        if (entry.room.members.size > 0) return false;
+      }
+      let done;
+      removing.set(id, new Promise((resolve) => (done = resolve)));
+      try {
+        if (entry) {
+          entry.room.evicted = true;
+          for (const t of [entry.room.saveTimer, entry.room.freshTimer, entry.room.evictTimer]) clearTimeout(t);
+          rooms.delete(id);
+        }
+        await store.remove(id);
+        return true;
+      } finally {
+        removing.delete(id);
+        done();
+      }
     },
     /** The documents whose rooms are in memory (Craft Docs' by id, the others' as `app:doc`). */
     loadedRooms: () =>

@@ -169,6 +169,15 @@ export function createStore(dataDir, { flushMs = 20 } = {}) {
       if (this.idle(id)) rooms.delete(id);
     },
 
+    /** Delete everything stored for a room (after every write already queued for it). */
+    async remove(id) {
+      const s = state(id);
+      if (s.buffer.length || s.durable) await flush(id);
+      await s.chain;
+      await rm(dirOf(id), { recursive: true, force: true });
+      rooms.delete(id);
+    },
+
     /** Whether the room was ever stored. */
     async exists(id) {
       try {
